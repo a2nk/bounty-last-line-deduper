@@ -1,6 +1,9 @@
 // Last-Line Deduper — Aanx Code entry for make.fun.
-// Backward byte scan with an open-addressed hash table; full byte compare
-// on hash matches, so lines stay byte-exact (UTF-8 safe, no decoding).
+//
+// Idea is simple: walk the lines from the bottom up. The first time a line
+// shows up on that walk is its last occurrence, so keep that one and drop
+// every earlier copy. Everything works on raw bytes — nothing gets decoded,
+// so UTF-8 (or any other encoding) comes out exactly as it went in.
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 
 const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
@@ -9,82 +12,108 @@ const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 function dedup(buf) {
   const n = buf.length;
   if (n === 0) return buf;
-  // Collect line starts (line = bytes up to, not including, '\n').
+
+  // Index the lines first: where each one starts and how long it is.
+  // indexOf does the newline hunt in native code, much faster than a
+  // byte-by-byte loop in JS.
   let cap = 1024;
   let starts = new Int32Array(cap);
+  let lens = new Int32Array(cap);
   let lines = 0;
-  starts[lines++] = 0;
-  for (let i = 0; i < n; i++) {
-    if (buf[i] === 10 && i + 1 < n) {
-      if (lines === cap) {
-        const next = new Int32Array(cap * 2);
-        next.set(starts);
-        starts = next;
-        cap *= 2;
-      }
-      starts[lines++] = i + 1;
+  let pos = 0;
+  for (;;) {
+    const nl = buf.indexOf(10, pos);
+    const end = nl === -1 ? n : nl;
+    if (lines === cap) {
+      const nextStarts = new Int32Array(cap * 2);
+      const nextLens = new Int32Array(cap * 2);
+      nextStarts.set(starts);
+      nextLens.set(lens);
+      starts = nextStarts;
+      lens = nextLens;
+      cap *= 2;
     }
+    starts[lines] = pos;
+    lens[lines] = end - pos;
+    lines++;
+    if (nl === -1 || nl + 1 >= n) break;
+    pos = nl + 1;
   }
-  const lineEnd = (idx) =>
-    idx + 1 < lines ? starts[idx + 1] - 1 : buf[n - 1] === 10 ? n - 1 : n;
 
-  // Hash table sized to keep load factor under 1/2.
+  // Open-addressed hash table, sized so it stays at most half full.
+  // Each slot remembers the line's hash too, so most probes can skip the
+  // byte compare entirely.
   let size = 1024;
   while (size < lines * 2) size *= 2;
   const mask = size - 1;
   const table = new Int32Array(size); // line index + 1, 0 = empty
+  const hashes = new Int32Array(size);
   const keep = new Uint8Array(lines);
   let keptBytes = 0;
 
-  // Walk lines backward: first time we see a line is its last occurrence.
   for (let idx = lines - 1; idx >= 0; idx--) {
     const s = starts[idx];
-    const e = lineEnd(idx);
-    const len = e - s;
-    // Sampled hash: up to ~16 bytes spread over the line plus its last
-    // byte. Collisions only cost a full byte compare, never correctness.
-    let h = 2166136261 ^ len;
-    const step = len > 16 ? (len / 16) | 0 : 1;
-    for (let i = s; i < e; i += step) {
-      h ^= buf[i];
+    const len = lens[idx];
+    const e = s + len;
+
+    // Short lines get hashed whole. Long ones are sampled at a few spread
+    // spots (4 bytes at a time) plus the tail — a hash collision only ever
+    // costs a full byte compare below, never correctness.
+    let h = (2166136261 ^ len) | 0;
+    if (len <= 24) {
+      for (let i = s; i < e; i++) {
+        h ^= buf[i];
+        h = Math.imul(h, 16777619);
+      }
+    } else {
+      // ~32 chunks spread over the whole line. Sampling too sparsely is a
+      // trap: lines that differ only in an unsampled spot all hash the
+      // same and pile into one giant probe cluster.
+      const step = Math.max(4, ((len / 32) | 0) & ~3);
+      for (let i = s; i + 4 <= e; i += step) {
+        h ^= buf.readInt32LE(i);
+        h = Math.imul(h, 16777619);
+      }
+      h ^= buf.readInt32LE(e - 4);
       h = Math.imul(h, 16777619);
     }
-    if (len > 0) {
-      h ^= buf[e - 1];
-      h = Math.imul(h, 16777619);
-    }
+
     let slot = h & mask;
     for (;;) {
       const cur = table[slot];
       if (cur === 0) {
         table[slot] = idx + 1;
+        hashes[slot] = h;
         keep[idx] = 1;
         keptBytes += len + 1;
         break;
       }
-      const other = cur - 1;
-      const os = starts[other];
-      const oe = lineEnd(other);
-      if (oe - os === len) {
-        let same = true;
-        for (let i = 0; i < len; i++) {
-          if (buf[s + i] !== buf[os + i]) { same = false; break; }
+      if (hashes[slot] === h) {
+        const other = cur - 1;
+        if (lens[other] === len) {
+          const os = starts[other];
+          let same = true;
+          for (let i = 0; i < len; i++) {
+            if (buf[s + i] !== buf[os + i]) { same = false; break; }
+          }
+          if (same) break; // an identical line already kept below: drop
         }
-        if (same) break; // duplicate of a later line: drop
       }
       slot = (slot + 1) & mask;
     }
   }
 
+  // One preallocated output buffer, kept lines copied in original order,
+  // each closed with a single newline.
   const out = Buffer.allocUnsafe(keptBytes);
-  let pos = 0;
+  let at = 0;
   for (let idx = 0; idx < lines; idx++) {
     if (!keep[idx]) continue;
     const s = starts[idx];
-    const e = lineEnd(idx);
-    buf.copy(out, pos, s, e);
-    pos += e - s;
-    out[pos++] = 10;
+    const len = lens[idx];
+    buf.copy(out, at, s, s + len);
+    at += len;
+    out[at++] = 10;
   }
   return out;
 }

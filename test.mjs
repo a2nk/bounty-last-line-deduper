@@ -35,12 +35,19 @@ const cases = [
   "trailing space \ntrailing space\ntrailing space \n",
   "a\r\nb\na\r\n",
   Array.from({ length: 5000 }, (_, i) => "line-" + (i % 700)).join("\n") + "\n",
+  "no trailing newline\nsecond line",
+  // Long lines that differ only in the middle: the hash sampler must not
+  // lump them together, and the byte compare must keep them apart.
+  Array.from({ length: 2000 }, (_, i) => "x".repeat(80) + (i % 300) + "y".repeat(40)).join("\n") + "\n",
 ];
 for (const c of cases) {
   const input = Buffer.from(c, "utf8");
   assert.deepEqual(run(input), reference(input), "mismatch for " + JSON.stringify(c.slice(0, 40)));
 }
-console.log("correctness: " + cases.length + " cases passed");
+// Raw non-UTF-8 bytes must survive untouched.
+const binary = Buffer.from([0xff, 0xfe, 0x0a, 0x61, 0x0a, 0xff, 0xfe, 0x0a]);
+assert.deepEqual(run(binary), Buffer.from([0x61, 0x0a, 0xff, 0xfe, 0x0a]));
+console.log("correctness: " + (cases.length + 1) + " cases passed");
 
 // Benchmark: 200k lines drawn from 20k distinct lines.
 const big = Buffer.from(
